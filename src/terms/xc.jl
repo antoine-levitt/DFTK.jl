@@ -8,12 +8,12 @@ struct Xc
     # Threshold for potential terms: Below this value a potential term is counted as zero.
     potential_threshold::Real
 
-    # Use non-linear core correction or not
-    use_nlcc::Bool
+    use_nlcc::Bool      # Use non-linear core correction or not
+    nlcc_from_vw::Bool  # Use van Weizsäcker kinetic energy density for τcore
 end
 function Xc(functionals::AbstractVector{<:Functional}; scaling_factor=1,
-            potential_threshold=0, use_nlcc=true)
-    Xc(functionals, scaling_factor, potential_threshold, use_nlcc)
+            potential_threshold=0, use_nlcc=true, nlcc_from_vw=false)
+    Xc(functionals, scaling_factor, potential_threshold, use_nlcc, nlcc_from_vw)
 end
 function Xc(functionals::AbstractVector; kwargs...)
     fun = map(functionals) do f
@@ -21,7 +21,6 @@ function Xc(functionals::AbstractVector; kwargs...)
     end
     Xc(convert(Vector{Functional}, fun); kwargs...)
 end
-@deprecate Xc(functional; kwargs...) Xc([functional]; kwargs...)
 
 function Base.show(io::IO, xc::Xc)
     fac = isone(xc.scaling_factor) ? "" : ", scaling_factor=$(xc.scaling_factor)"
@@ -36,14 +35,23 @@ function (xc::Xc)(basis::PlaneWaveBasis{T}) where {T}
     ρcore = nothing
     if xc.use_nlcc && any(has_core_density, basis.model.atoms)
         ρcore = ρ_from_total(basis, atomic_total_density(basis, CoreDensity()))
-        minimum(ρcore) < -sqrt(eps(T)) && @warn("Negative ρcore detected: $(minimum(ρcore))")
+        if mpi_master(basis.comm_kpts) && minimum(ρcore) < -sqrt(eps(T))
+            @debug "xc: Negative ρcore: $(minimum(ρcore))"
+        end
     end
+
     τcore = nothing
-    if (   xc.use_nlcc && any(needs_τ, xc.functionals)
-        && any(has_core_kinetic_energy_density, basis.model.atoms))
-        τcore = ρ_from_total(basis, atomic_total_density(basis, CoreKineticEnergyDensity()))
-        minimum(τcore) < -sqrt(eps(T)) && @warn("Negative τcore detected: $(minimum(τcore))")
+    if xc.use_nlcc && any(needs_τ, xc.functionals)
+        if !isnothing(ρcore) && xc.nlcc_from_vw
+            τcore = von_weizsaecker_kinetic_energy_density(basis, ρcore)
+        elseif any(has_core_kinetic_energy_density, basis.model.atoms)
+            τcore = ρ_from_total(basis, atomic_total_density(basis, CoreKineticEnergyDensity()))
+        end
+        if !isnothing(τcore) && mpi_master(basis.comm_kpts) && minimum(τcore) < -sqrt(eps(T))
+            @debug "xc: Negative τcore: $(minimum(τcore))"
+        end
     end
+
     functionals = map(xc.functionals) do fun
         # Strip duals from functional parameters if needed
         params = parameters(fun)
@@ -72,8 +80,7 @@ struct TermXc{T,CT,TCT} <: TermNonlinear where {T,CT,TCT}
 end
 DftFunctionals.needs_τ(term::TermXc) = any(needs_τ, term.functionals)
 
-function xc_potential_real(term::TermXc, basis::PlaneWaveBasis{T}, ψ, occupation;
-                           ρ, τ=nothing) where {T}
+function xc_potential_real(term::TermXc, basis::PlaneWaveBasis{T}; ρ, τ=nothing) where {T}
     @assert !isempty(term.functionals)
     @assert all(family(xc) in (:lda, :gga, :mgga, :mggal) for xc in term.functionals)
 
@@ -111,14 +118,14 @@ function xc_potential_real(term::TermXc, basis::PlaneWaveBasis{T}, ψ, occupatio
     # Potential contributions Vρ -2 ∇⋅(Vσ ∇ρ) + ΔVl
     potential = zero(ρ)
     @views for s = 1:n_spin
-        Vρ = to_device(basis.architecture, reshape(terms.Vρ, n_spin, basis.fft_size...))
+        Vρ = reshape(terms.Vρ, n_spin, basis.fft_size...)
 
         potential[:, :, :, s] .+= Vρ[s, :, :, :]
         if haskey(terms, :Vσ) && any(x -> abs(x) > potential_threshold, terms.Vσ)
             # Need gradient correction
             # TODO Drop do-block syntax here?
             potential[:, :, :, s] .+= -2divergence_real(basis) do α
-                Vσ = to_device(basis.architecture, reshape(terms.Vσ, :, basis.fft_size...))
+                Vσ = reshape(terms.Vσ, :, basis.fft_size...)
 
                 # Extra factor (1/2) for s != t is needed because libxc only keeps σ_{αβ}
                 # in the energy expression. See comment block below on spin-polarised XC.
@@ -130,7 +137,7 @@ function xc_potential_real(term::TermXc, basis::PlaneWaveBasis{T}, ψ, occupatio
         if haskey(terms, :Vl) && any(x -> abs(x) > potential_threshold, terms.Vl)
             @warn "Meta-GGAs with a Δρ term have not yet been thoroughly tested." maxlog=1
             mG² = .-norm2.(G_vectors_cart(basis))
-            Vl  = to_device(basis.architecture, reshape(terms.Vl, n_spin, basis.fft_size...))
+            Vl  = reshape(terms.Vl, n_spin, basis.fft_size...)
             Vl_fourier = fft(basis, Vl[s, :, :, :])
             potential[:, :, :, s] .+= irfft(basis, mG² .* Vl_fourier)  # ΔVl
         end
@@ -140,7 +147,7 @@ function xc_potential_real(term::TermXc, basis::PlaneWaveBasis{T}, ψ, occupatio
     Vτ = nothing
     if haskey(terms, :Vτ) && any(x -> abs(x) > potential_threshold, terms.Vτ)
         # Need meta-GGA non-local operator (Note: -½ part of the definition of DivAgrid)
-        Vτ = to_device(basis.architecture, reshape(terms.Vτ, n_spin, basis.fft_size...))
+        Vτ = reshape(terms.Vτ, n_spin, basis.fft_size...)
         Vτ = term.scaling_factor * permutedims(Vτ, (2, 3, 4, 1))
     end
 
@@ -152,7 +159,7 @@ end
 
 @views @timing "ene_ops: xc" function ene_ops(term::TermXc, basis::PlaneWaveBasis,
                                               ψ, occupation; ρ, τ=nothing, kwargs...)
-    E, Vxc, Vτ = xc_potential_real(term, basis, ψ, occupation; ρ, τ)
+    E, Vxc, Vτ = xc_potential_real(term, basis; ρ, τ)
 
     ops = map(basis.kpoints) do kpt
         if !isnothing(Vτ)
@@ -196,7 +203,7 @@ end
     isnothing(term.ρcore) && isnothing(term.τcore) && return nothing
 
     model = basis.model
-    _, Vρ_real, Vτ_real = xc_potential_real(term, basis, ψ, occupation; ρ, τ)
+    _, Vρ_real, Vτ_real = xc_potential_real(term, basis; ρ, τ)
     Vτ_fourier = nothing
     if model.spin_polarization in (:none, :spinless)
         Vρ_fourier = fft(basis, Vρ_real[:,:,:,1])
@@ -286,7 +293,7 @@ energy. Then the potential Vxc is defined by
     δEtot = ∫ Vρ δρ + Vσ δσ + Vτ δτ + Vl δΔρ
           = 2 ∫ Vρ ϕᵢ δϕᵢ + 4 ∫ Vσ ∇ρ ⋅ ∇(ϕᵢ δϕᵢ) +  ∫ Vτ ∇ϕᵢ ⋅ ∇δϕᵢ   + 2 ∫   Vl Δ(ϕᵢ δϕᵢ)
           = 2 ∫ Vρ ϕᵢ δϕᵢ - 4 ∫ div(Vσ ∇ρ) ϕᵢ δϕᵢ -  ∫ div(Vτ ∇ϕᵢ) δϕᵢ + 2 ∫ Δ(Vl)  ϕᵢ δϕᵢ
-where we performed an integration by parts in the last tho equations
+where we performed an integration by parts in the last two equations
 (boundary terms drop by periodicity). For GGA functionals we identify
     Vxc = Vρ - 2 div(Vσ ∇ρ),
 see also Richard Martin, Electronic structure, p. 158. For meta-GGAs an extra term ΔVl appears
@@ -399,22 +406,38 @@ function LibxcDensities(basis::PlaneWaveBasis{T}, max_derivative::Integer, ρ, �
     LibxcDensities{T}(basis, max_derivative, ρ_real, ∇ρ_real, σ_real, Δρ_real, τ_Libxc)
 end
 
-function _check_negative_bonding_indicator_α(densities::LibxcDensities{T}) where {T}
-    if !isnothing(densities.τ_real) && !isnothing(densities.σ_real)
-        n_spin = densities.basis.model.n_spin_components
-        has_negative_α = @views any(1:n_spin) do iσ
-            # α = (τ - τ_W) / τ_unif should be positive with τ_W = |∇ρ|² / 8ρ
-            # equivalently, check 8ρτ - |∇ρ|² ≥ 0
-            α_check = (8 .* densities.ρ_real[iσ, :, :, :] .* densities.τ_real[iσ, :, :, :]
-                       .- densities.σ_real[DftFunctionals.spinindex_σ(iσ, iσ), :, :, :])
-            any(α_check .<= -sqrt(eps(T)))
+function _check_negative_bonding_indicator_α(densities::LibxcDensities{T};
+                                             density_threshold=100eps(T)) where {T}
+    # TODO: The idea here is that libxc cuts components of the XC evaluation anyway if
+    #       the density (or contracted density gradient) is below a certain threshold,
+    #       so we do the same here for the check to make sure this is not too noisy.
+    if isnothing(densities.τ_real) || isnothing(densities.σ_real)
+        return
+    end
+
+    n_spin = densities.basis.model.n_spin_components
+    failure_indicator = @views minimum(1:n_spin) do iσ
+        # α = (τ - τ_W) / τ_unif should be positive with τ_W = |∇ρ|² / 8ρ
+        # equivalently, check 8ρτ - |∇ρ|² ≥ 0
+        ρ = densities.ρ_real[iσ, :, :, :]
+        σ = densities.σ_real[DftFunctionals.spinindex_σ(iσ, iσ), :, :, :]
+        τ = densities.τ_real[iσ, :, :, :]
+        failure_indicator = @. ((ρ * τ - σ/8)
+                                * (abs(ρ) ≥ density_threshold)
+                                * (abs(σ) ≥ density_threshold)
+                                * (abs(τ) ≥ density_threshold))
+        minimum(failure_indicator)
+    end
+    if mpi_master(densities.basis.comm_kpts)
+        if failure_indicator < -eps(T)
+            @debug "xc: α failure indicator: $failure_indicator"
         end
-        if has_negative_α
+        if failure_indicator < -sqrt(eps(T))
             @warn "Exchange-correlation term: the kinetic energy density τ is smaller " *
                   "than the von Weizsäcker kinetic energy density τ_W somewhere. " *
                   "This can lead to unphysical results. " *
                   "This can be caused by pseudopotentials without a non-linear core correction " *
-                  "for τ, or by an unphysical initial guess for τ. " *
+                  "for τ, a too small Ecut value or an unphysical initial guess for τ. " *
                   "This message is only logged once." maxlog=1
         end
     end
@@ -430,7 +453,7 @@ function compute_kernel(term::TermXc, basis::PlaneWaveBasis{T}; ρ, kwargs...) w
     # For LDA the Kernel is known to be diagonal, so we can get away
     # with a single push-forward (two for spin-polarized case)
     if n_spin == 1
-        f_spinless(ε) = xc_potential_real(term, basis, nothing, nothing; ρ=ρ.+ε).potential
+        f_spinless(ε) = xc_potential_real(term, basis; ρ=ρ.+ε).potential
         δpotential = ForwardDiff.derivative(f_spinless, zero(T))
         Diagonal(vec(δpotential))
     else
@@ -438,8 +461,8 @@ function compute_kernel(term::TermXc, basis::PlaneWaveBasis{T}; ρ, kwargs...) w
         function f_collinear(ε)
             dρ1 = reshape([ε, 0], 1, 1, 1, 2)
             dρ2 = reshape([0, ε], 1, 1, 1, 2)
-            stack([xc_potential_real(term, basis, nothing, nothing; ρ=ρ.+dρ1).potential,
-                   xc_potential_real(term, basis, nothing, nothing; ρ=ρ.+dρ2).potential])
+            stack([xc_potential_real(term, basis; ρ=ρ.+dρ1).potential,
+                   xc_potential_real(term, basis; ρ=ρ.+dρ2).potential])
         end
         δpotential = ForwardDiff.derivative(f_collinear, zero(T))
 
@@ -455,30 +478,41 @@ end
 
 
 function apply_kernel(term::TermXc, basis::PlaneWaveBasis{T}, δρ::AbstractArray{Tδρ};
-                      ρ, q=zero(Vec3{T}), kwargs...) where {T, Tδρ<:Union{T,Complex{T}}}
-    isempty(term.functionals) && return nothing
-    @assert (all(family(xc) in (:lda, :gga, :mggal) && !needs_τ(xc) for xc in term.functionals))
-
-    if !iszero(q) && !isnothing(term.ρcore)
-        error("Phonon computations are not supported for models using nonlinear core "
-              * "correction.")
+                      ρ, τ=nothing, δτ=nothing, q=zero(Vec3{T}),
+                      kwargs...) where {T, Tδρ<:Union{T,Complex{T}}}
+    isempty(term.functionals) && return (;)
+    if needs_τ(term)
+        isnothing(τ) && error("TermXc needs the kinetic energy density τ in the kernel.")
+        isnothing(δτ) && error("TermXc needs the kinetic energy density variation δτ in the kernel.")
+    end
+    if !iszero(q)
+        isnothing(term.ρcore) || error("Phonon computations are not supported for models "
+                                       * "using nonlinear core correction.")
+        @assert all(family(xc) in (:lda,) for xc in term.functionals)
     end
 
     # Key insight: kernel application is just a Hessian-vector product,
     # which is computed with a push-forward of the gradient.
-    f(ρ_eval) = xc_potential_real(term, basis, nothing, nothing; ρ=ρ_eval).potential
+    f(ρ_eval, τ_eval) = xc_potential_real(term, basis; ρ=ρ_eval, τ=τ_eval)
     Tag = typeof(ForwardDiff.Tag(f, T))
     if Tδρ <: T
         # Usually δρ has the same type, so we do a standard push-forward
         ε = Dual{Tag}(zero(T), one(T))
-        ForwardDiff.partials.(f(ρ .+ ε .* δρ), 1)
+        τ_δτ = needs_τ(term) ? τ .+ ε .* δτ : nothing
+        pot = f(ρ .+ ε .* δρ, τ_δτ)
+        δVρ = ForwardDiff.partials.(pot.potential, 1)
+        δVτ = isnothing(pot.Vτ) ? nothing : ForwardDiff.partials.(pot.Vτ, 1)
+        (; δVρ, δVτ)
     else
         # But for complex δρ (phonons) we need to push the real and imaginary
         # parts forward separately
         ε1 = Dual{Tag}(zero(T), one(T), zero(T))
         ε2 = Dual{Tag}(zero(T), zero(T), one(T))
-        potential = f(ρ .+ ε1 .* real.(δρ) .+ ε2 .* imag.(δρ))
-        ForwardDiff.partials.(potential, 1) .+ im .* ForwardDiff.partials.(potential, 2)
+        τ_δτ = needs_τ(term) ? τ .+ ε1 .* real.(δτ) .+ ε2 .* imag.(δτ) : nothing
+        pot = f(ρ .+ ε1 .* real.(δρ) .+ ε2 .* imag.(δρ), τ_δτ)
+        δVρ = ForwardDiff.partials.(pot.potential, 1) .+ im .* ForwardDiff.partials.(pot.potential, 2)
+        δVτ = isnothing(pot.Vτ) ? nothing : ForwardDiff.partials.(pot.Vτ, 1) .+ im .* ForwardDiff.partials.(pot.Vτ, 2)
+        (; δVρ, δVτ)
     end
 end
 
@@ -501,14 +535,9 @@ function DftFunctionals.potential_terms(xc::DispatchFunctional, density::LibxcDe
     potential_terms(xc, _matify(density.ρ_real), _matify(density.σ_real),
                         _matify(density.τ_real), _matify(density.Δρ_real))
 end
-
-# Ensure functionals from DftFunctionals are sent to the CPU
-# TODO: Allow GPUArrys once DftFunctionals is refactored to support GPU. 
 function DftFunctionals.potential_terms(fun::DftFunctionals.Functional, density::LibxcDensities)
-    maticpuify(::Nothing) = nothing
-    maticpuify(x::AbstractArray) = reshape(Array(x), size(x, 1), :)
-    DftFunctionals.potential_terms(fun, maticpuify(density.ρ_real), maticpuify(density.σ_real),
-                                        maticpuify(density.τ_real), maticpuify(density.Δρ_real))
+    potential_terms(fun, _matify(density.ρ_real), _matify(density.σ_real),
+                         _matify(density.τ_real), _matify(density.Δρ_real))
 end
 
 function DftFunctionals.potential_terms(xcs::Vector{Functional}, density::LibxcDensities)
@@ -520,17 +549,13 @@ function DftFunctionals.potential_terms(xcs::Vector{Functional}, density::LibxcD
     result
 end
 
-# Ensure functionals from DftFunctionals are sent to the CPU
-# TODO: Allow GPUArrys once DftFunctionals is refactored to support GPU. 
-function DftFunctionals.energy_density(fun::DftFunctionals.Functional, density::LibxcDensities)
-    maticpuify(::Nothing) = nothing
-    maticpuify(x::AbstractArray) = reshape(Array(x), size(x, 1), :)
-    DftFunctionals.energy_density(fun, maticpuify(density.ρ_real), maticpuify(density.σ_real),
-                                       maticpuify(density.τ_real), maticpuify(density.Δρ_real))
-end
 function DftFunctionals.energy_density(xc::DispatchFunctional, density::LibxcDensities)
     energy_density(xc, _matify(density.ρ_real), _matify(density.σ_real),
                        _matify(density.τ_real), _matify(density.Δρ_real))
+end
+function DftFunctionals.energy_density(fun::DftFunctionals.Functional, density::LibxcDensities)
+    energy_density(fun, _matify(density.ρ_real), _matify(density.σ_real),
+                        _matify(density.τ_real), _matify(density.Δρ_real))
 end
 function DftFunctionals.energy_density(xcs::Vector{Functional}, density::LibxcDensities{T}) where {T}
     xcs = filter(has_energy, xcs)

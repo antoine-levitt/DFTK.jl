@@ -26,11 +26,11 @@ function my_callback(info)
     info.stage == :finalize && return
     global resids
     info.n_iter == 1 && (resids = [])
-    err = norm(info.ρout - info.ρin)
+    err = norm(info.ρ - info.ρin)
     println(info.n_iter, " ", err)
     push!(resids, err)
 end
-my_isconverged = info -> norm(info.ρout - info.ρin) < tol
+my_isconverged = info -> norm(info.ρ - info.ρin) < tol
 opts = (; callback=my_callback, is_converged=my_isconverged, maxiter, tol,
         diagtolalg=AdaptiveDiagtol(; diagtol_max=diagtol))
 
@@ -40,7 +40,7 @@ global gaps = []
 global as = (10.26, 11.405)
 for a in as
     lattice = a / 2 .* [[0 1 1.]; [1 0 1.]; [1 1 0.]]
-    model = model_DFT(lattice, atoms, positions, LDA())
+    model = model_DFT(lattice, atoms, positions; functionals=LDA())
     basis = PlaneWaveBasis(model; Ecut, kgrid)
     res = self_consistent_field(basis; opts...)
     gap = res.eigenvalues[1][5] - res.eigenvalues[1][4]

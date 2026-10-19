@@ -20,8 +20,10 @@
         ]
         system = periodic_system(atoms, lattice)
 
-        symmetries = DFTK.symmetry_operations(system; check_symmetry=true)
-        @test length(symmetries) == 48
+        symmetries = DFTK.symmetry_operations(system; check_symmetry=true, time_reversal=true)
+        # 48 spatial Fm-3m ops, augmented with 48 antiunitary (θ=-1) conjugation partners
+        @test length(symmetries) == 96
+        @test count(s -> s.θ == +1, symmetries) == 48
         @test spglib_dataset(system).spacegroup_number == 225
     end
 
@@ -36,7 +38,7 @@
         function G_vectors_calls(basis)
             for symop in basis.symmetries
                 invS = Mat3{Int}(inv(symop.S))
-                for (ig, G) in enumerate(DFTK.G_vectors_generator(basis.fft_size))
+                for (ig, G) in enumerate(DFTK.G_vectors(basis.fft_size))
                     igired = DFTK.index_G_vectors(basis, invS * G)
                 end
             end

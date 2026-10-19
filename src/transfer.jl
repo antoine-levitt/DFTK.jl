@@ -52,9 +52,10 @@ function transfer_mapping(basis_in::PlaneWaveBasis,  kpt_in::Kpoint,
 
     idcs_in  = 1:length(G_vectors(basis_in, kpt_in))  # All entries from idcs_in
     kpt_in == kpt_out && return idcs_in, idcs_in
+    Gvec_in = to_cpu(G_vectors(basis_in, kpt_in))  # not GPU-friendly, so move to CPU, work there and convert back at the end
 
     # Get indices of the G vectors of the old basis inside the new basis.
-    idcs_out = index_G_vectors.(Ref(basis_out), G_vectors(basis_in, kpt_in) .- Ref(ΔG))
+    idcs_out = index_G_vectors.(Ref(basis_out), Gvec_in .- Ref(ΔG))
 
     # In the case where G_vectors(basis_in.kpoints[ik]) are bigger than vectors
     # in the fft_size box of basis_out, we need to filter out the "nothings" to
@@ -75,7 +76,10 @@ function transfer_mapping(basis_in::PlaneWaveBasis,  kpt_in::Kpoint,
         idcs_out = idcs_out[idcs_out .!= nothing]
     end
 
-    idcs_in, idcs_out
+    # the nothings have been filtered out
+    idcs_in_finally = to_device(basis_in.architecture, Vector{Int}(idcs_in))
+    idcs_out_finally = to_device(basis_out.architecture, Vector{Int}(idcs_out))
+    idcs_in_finally, idcs_out_finally
 end
 
 """
@@ -188,7 +192,15 @@ function find_equivalent_kpt(basis::PlaneWaveBasis{T}, kcoord, spin; tol=sqrt(ep
     indices_σ = krange_spin(basis, spin)
     kcoords_σ = getfield.(basis.kpoints[indices_σ], :coordinate)
     # Unique by construction.
-    index::Int = findfirst(isapprox(kcoord_red; atol=tol), kcoords_σ) + (indices_σ[1] - 1)
+    found = findfirst(isapprox(kcoord_red; atol=tol), kcoords_σ)
+    if isnothing(found)
+        # With BZ symmetry reduction (including conjugation), `kcoord` may not be
+        # present in basis.kpoints — only a symmetry image of it. Callers operating on
+        # arbitrary k-points (e.g. q≠0 transfer) need an unfolded basis.
+        error("k-point $(kcoord) not found in basis.kpoints. Use unfold_bz or build " *
+              "the basis with use_symmetries_for_kpoint_reduction=false.")
+    end
+    index::Int = found + (indices_σ[1] - 1)
 
     return (; index, ΔG)
 end
@@ -203,28 +215,6 @@ function k_to_kpq_permutation(basis::PlaneWaveBasis, q)
                for kpt in kpoints]
     @assert isperm(indices)
     indices
-end
-
-@doc raw"""
-Return the Fourier coefficients for the Bloch waves ``f^{\rm real}_{q} ψ_{k-q}`` in an
-element of `basis.kpoints` equivalent to ``k-q``.
-"""
-@views function multiply_ψ_by_blochwave(basis::PlaneWaveBasis{T}, ψ, f_real, q=zero(Vec3{T})) where {T}
-    fψ = zero.(ψ)
-    real_buffer = similar(f_real, Complex{T}, basis.fft_size...)
-    norm = basis.fft_grid.fft_normalization * basis.fft_grid.ifft_normalization
-    # First, express ψ_{[k-q]} in the basis of k-q points…
-    ψ_minus_q = transfer_blochwave_equivalent_to_actual(basis, ψ, -q)
-    for (ik, kpt) in enumerate(basis.kpoints)
-        # … then perform the multiplication with f in real space and get the Fourier
-        # coefficients.
-        for n = 1:size(ψ[ik], 2)
-            ifft!(real_buffer, basis, ψ_minus_q[ik].kpt, ψ_minus_q[ik].ψk[:, n]; normalize=false)
-            real_buffer .*= f_real[:, :, :, kpt.spin] .* norm
-            fft!(fψ[ik][:, n], basis, kpt, real_buffer; normalize=false)
-        end
-    end
-    fψ
 end
 
 """

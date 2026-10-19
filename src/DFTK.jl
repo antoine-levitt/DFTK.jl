@@ -13,8 +13,10 @@ using GPUArraysCore
 using Random
 using PrecompileTools
 using PseudoPotentialData
+using LOBPCGEigensolver
+import LOBPCGEigensolver: lobpcg, precondprep!, DefaultLobpcgCallback
 
-@template (FUNCTIONS, METHODS, MACROS) = 
+@template (FUNCTIONS, METHODS, MACROS) =
     """
     $(TYPEDSIGNATURES)
     $(DOCSTRING)
@@ -34,12 +36,14 @@ include("common/spherical_harmonics.jl")
 include("common/split_evenly.jl")
 include("common/mpi.jl")
 include("common/threading.jl")
+include("common/debugdump.jl")
 include("common/printing.jl")
 include("common/cis2pi.jl")
 include("common/versioninfo.jl")
 include("architecture.jl")
 include("common/zeros_like.jl")
 include("common/norm.jl")
+include("common/unique_norms.jl")
 include("common/quadrature.jl")
 include("common/hankel.jl")
 include("common/hydrogenic.jl")
@@ -64,7 +68,7 @@ export element_symbol, mass, species  # Note: Re-exported from AtomsBase
 export virtual_crystal_approximation
 include("elements.jl")
 
-export SymOp
+export SymOp, transform_kpoint_coordinate
 include("SymOp.jl")
 
 export Smearing
@@ -81,7 +85,6 @@ export irfft
 export ifft!
 export fft
 export fft!
-export kgrid_from_maximal_spacing, kgrid_from_minimal_n_kpoints
 export KgridTotalNumber, KgridSpacing
 include("Smearing.jl")
 include("Model.jl")
@@ -101,9 +104,11 @@ include("supercell.jl")
 export Energies
 include("Energies.jl")
 
-export Coulomb, SphericallyTruncatedCoulomb
+export Coulomb
+export SphericallyTruncatedCoulomb
+export WignerSeitzTruncatedCoulomb
 export ShortRangeCoulomb, LongRangeCoulomb
-export ProbeCharge, ReplaceSingularity
+export ProbeCharge, ReplaceSingularity, VoxelAveraged
 include("coulomb.jl")
 
 export Hamiltonian
@@ -163,10 +168,9 @@ export HybridFunctional, PBE0, HSE
 include("standard_models.jl")
 
 export KerkerMixing, KerkerDosMixing, SimpleMixing, DielectricMixing
-export LdosMixing, HybridMixing, χ0Mixing
+export LdosMixing, LdosDielectricMixing, LdosXcDiagonalMixing, χ0Mixing
 export FixedBands, AdaptiveBands
-export scf_damping_solver
-export scf_anderson_solver
+export ScfDampingSolver, ScfAndersonDensitySolver, ScfAndersonSolver
 export self_consistent_field, kwargs_scf_checkpoints
 export ScfConvergenceEnergy, ScfConvergenceDensity, ScfConvergenceForce
 export ScfSaveCheckpoints, ScfDefaultCallback, AdaptiveDiagtol
@@ -201,9 +205,7 @@ export random_density
 include("density_methods.jl")
 
 export load_psp
-export list_psp
 include("pseudo/load_psp.jl")
-include("pseudo/list_psp.jl")
 include("pseudo/pseudopotential_data.jl")
 
 export atomic_system, periodic_system  # Reexport from AtomsBase
@@ -252,10 +254,10 @@ include("postprocess/refine.jl")
 # Workarounds
 include("workarounds/dummy_inplace_fft.jl")
 include("workarounds/forwarddiff_rules.jl")
+include("workarounds/forwarddiff_gemm.jl")
 
 # Optimized generic GPU functions and GPU workarounds
 include("gpu/linalg.jl")
-include("gpu/gpu_arrays.jl")
 
 # Precompilation block with a basic workflow
 

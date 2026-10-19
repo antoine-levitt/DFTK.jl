@@ -296,7 +296,7 @@ function band_data_to_dict!(dict, band_data::NamedTuple; save_ψ=false, save_ρ=
         gather_and_store!(diagonalization, "n_iter",         basis, diag_n_iter)
     end
 
-    if save_ψ
+    if save_ψ && haskey(band_data, :ψ)
         # Store the employed G vectors using the largest rectangular grid
         # on which all bands can live
         n_G_vectors = [length(kpt.mapping) for kpt in basis.kpoints]
@@ -355,6 +355,7 @@ function scfres_to_dict!(dict, scfres::NamedTuple; save_ψ=true, save_ρ=true)
                :τ, :ρ, :ψ, :hubbard_n, :eigenvalues, :occupation, :εF, :diagonalization,
                :optim_res, # from direct_minimization, ignore it as it can be huge
                :is_converged, :nbandsalg, :fermialg, :diagtolalg, :solver, :eigensolver,
+               :ρin, :τin, # from SCF iterations; large, but not useful to store
                )
     propmap = Dict(:α => :damping_value, )  # compatibility mapping
     if mpi_master(scfres.basis.comm_kpts)

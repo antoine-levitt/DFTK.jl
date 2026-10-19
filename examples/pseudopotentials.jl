@@ -34,6 +34,12 @@
 # [PseudoDojo](http://www.pseudo-dojo.org/).
 # Then, we will compare the bandstructure at the converged parameters calculated
 # using the two PSPs.
+#
+# While pseudopotentials are standard, note that they remain an approximation.
+# A comparison of results obtained with different codes and pseudopotentials
+# — including DFTK with the PseudoDojo pseudopotentials —
+# against reference full-potential calculations
+# is available on https://acwf-verification.materialscloud.org/.
 
 using AtomsBuilder
 using DFTK
@@ -68,10 +74,9 @@ pseudopotentials_gth = Dict(:Si => family_gth[:Si])
 # For both pseudos, a reference energy is calculated with a cutoff of 140 Hartree, and
 # SCF calculations are run at increasing cutoffs until 1 meV / atom convergence is reached.
 
-#md # ```@raw html
-#md # <img src="../../assets/si_pseudos_ecut_convergence.png" width=600 height=400 />
-#md # ```
-#nb # <img src="https://docs.dftk.org/stable/assets/si_pseudos_ecut_convergence.png" width=600 height=400 />
+# ```@raw html
+# <img src="../../assets/si_pseudos_ecut_convergence.png" width=600 height=400 />
+# ```
 
 # The converged cutoffs are 26 Ha and 18 Ha for the GTH
 # and UPF pseudos respectively. We see that the GTH pseudopotential

@@ -122,11 +122,23 @@ end
         @testset "JSON ($label)" begin
             mktempdir() do tmpdir
                 dumpfile = mpi_bcast(joinpath(tmpdir, "scfres.json"), 0, basis.comm_kpts)
-                save_scfres(dumpfile, scfres)
+                save_scfres(dumpfile, scfres; save_ρ=true)
                 @test isfile(dumpfile)
                 data = open(JSON3.read, dumpfile)  # Get data back as dict
                 DictAgreement.test_agreement_scfres(scfres, data;
                                                     test_ψ=false, explicit_reshape=true)
+            end
+        end
+
+        @testset "debugdump ($label)" begin
+            mktempdir() do tmpdir
+                prefix = joinpath(tmpdir, "dftk-debugdump")
+                DFTK.debugdump_fermialg(scfres.basis, scfres.eigenvalues, scfres.fermialg;
+                                        model.temperature, model.smearing, scfres.εF,
+                                        excess=0.0, dexcess=0.0, prefix)
+                if mpi_master(scfres.basis.comm_kpts)
+                    @test isfile(prefix * "-fermialg-$(getpid()).json")
+                end
             end
         end
     end
